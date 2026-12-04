@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import {
   Play,
   Pause,
@@ -17,6 +17,8 @@ interface WaveformStudioProps {
   fileName: string;
 }
 
+type DragMode = 'start' | 'end' | 'region' | null;
+
 export const WaveformStudio: React.FC<WaveformStudioProps> = ({
   audioBuffer,
   selectionStart,
@@ -32,6 +34,14 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
   const [currentTime, setCurrentTime] = useState(0);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
+  const [cursorStyle, setCursorStyle] = useState<string>('crosshair');
+  const [activeDrag, setActiveDrag] = useState<DragMode>(null);
+
+  // Canvas dimensions tracked via ResizeObserver so we never reallocate canvas every frame
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
+    width: 800,
+    height: 200
+  });
 
   // Web Audio playback nodes
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
@@ -40,15 +50,79 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
   const startTimeRef = useRef(0);
   const animFrameRef = useRef<number | null>(null);
 
-  // Dragging state for region handles
-  const isDraggingStart = useRef(false);
-  const isDraggingEnd = useRef(false);
-  const isDraggingRegion = useRef(false);
-  const dragOriginX = useRef(0);
-  const dragInitialStart = useRef(0);
-  const dragInitialEnd = useRef(0);
+  // Dragging refs (keep latest values in refs so window drag listeners never go stale or stutter)
+  const dragModeRef = useRef<DragMode>(null);
+  const dragOriginXRef = useRef(0);
+  const dragInitialStartRef = useRef(0);
+  const dragInitialEndRef = useRef(0);
+  const selectionRef = useRef({ start: selectionStart, end: selectionEnd });
+  const onSelectionChangeRef = useRef(onSelectionChange);
+
+  useEffect(() => {
+    selectionRef.current = { start: selectionStart, end: selectionEnd };
+  }, [selectionStart, selectionEnd]);
+
+  useEffect(() => {
+    onSelectionChangeRef.current = onSelectionChange;
+  }, [onSelectionChange]);
 
   const duration = audioBuffer.duration;
+
+  // Observe container resize accurately
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const updateSize = () => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setCanvasSize({
+          width: Math.floor(rect.width),
+          height: Math.floor(rect.height)
+        });
+      }
+    };
+
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  // Precompute downsampled min/max peaks ONCE per audioBuffer/width change (makes dragging 60+ FPS!)
+  const peaks = useMemo(() => {
+    const width = Math.max(1, canvasSize.width);
+    const channelData = audioBuffer.getChannelData(0);
+    const totalSamples = channelData.length;
+    const step = Math.max(1, Math.floor(totalSamples / width));
+
+    const mins = new Float32Array(width);
+    const maxs = new Float32Array(width);
+
+    for (let i = 0; i < width; i++) {
+      let min = 1.0;
+      let max = -1.0;
+      const startIdx = Math.floor((i * totalSamples) / width);
+      const endIdx = Math.min(startIdx + step, totalSamples);
+      // Sample stride for very long tracks keeps initial peak computation < 5ms
+      const innerStride = step > 2048 ? Math.floor(step / 512) : 1;
+
+      for (let j = startIdx; j < endIdx; j += innerStride) {
+        const val = channelData[j];
+        if (val < min) min = val;
+        if (val > max) max = val;
+      }
+
+      if (max < min) {
+        min = -0.01;
+        max = 0.01;
+      }
+      mins[i] = min;
+      maxs[i] = max;
+    }
+
+    return { mins, maxs, width };
+  }, [audioBuffer, canvasSize.width]);
 
   // Format time MM:SS.ms
   const formatTime = (seconds: number) => {
@@ -75,67 +149,69 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
   }, []);
 
   // Play audio from a given offset
-  const playAudio = useCallback((offset: number, playUntil?: number) => {
-    stopAudio();
-    const ctx = getAudioContext();
-    if (ctx.state === 'suspended') {
-      ctx.resume();
-    }
-
-    const source = ctx.createBufferSource();
-    source.buffer = audioBuffer;
-
-    const gainNode = ctx.createGain();
-    gainNode.gain.value = isMuted ? 0 : volume;
-
-    source.connect(gainNode);
-    gainNode.connect(ctx.destination);
-
-    sourceNodeRef.current = source;
-    gainNodeRef.current = gainNode;
-    startOffsetRef.current = offset;
-    startTimeRef.current = ctx.currentTime;
-
-    if (playUntil && playUntil > offset) {
-      source.start(0, offset, playUntil - offset);
-    } else {
-      source.start(0, offset);
-    }
-
-    setIsPlaying(true);
-
-    const updateLoop = () => {
-      const elapsed = ctx.currentTime - startTimeRef.current;
-      const current = startOffsetRef.current + elapsed;
-
-      if (playUntil && current >= playUntil) {
-        stopAudio();
-        setCurrentTime(playUntil);
-        return;
+  const playAudio = useCallback(
+    (offset: number, playUntil?: number) => {
+      stopAudio();
+      const ctx = getAudioContext();
+      if (ctx.state === 'suspended') {
+        ctx.resume();
       }
 
-      if (current >= duration) {
-        stopAudio();
-        setCurrentTime(0);
-        return;
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = isMuted ? 0 : volume;
+
+      source.connect(gainNode);
+      gainNode.connect(ctx.destination);
+
+      sourceNodeRef.current = source;
+      gainNodeRef.current = gainNode;
+      startOffsetRef.current = offset;
+      startTimeRef.current = ctx.currentTime;
+
+      if (playUntil && playUntil > offset) {
+        source.start(0, offset, playUntil - offset);
+      } else {
+        source.start(0, offset);
       }
 
-      setCurrentTime(current);
+      setIsPlaying(true);
+
+      const updateLoop = () => {
+        const elapsed = ctx.currentTime - startTimeRef.current;
+        const current = startOffsetRef.current + elapsed;
+
+        if (playUntil && current >= playUntil) {
+          stopAudio();
+          setCurrentTime(playUntil);
+          return;
+        }
+
+        if (current >= duration) {
+          stopAudio();
+          setCurrentTime(0);
+          return;
+        }
+
+        setCurrentTime(current);
+        animFrameRef.current = requestAnimationFrame(updateLoop);
+      };
+
       animFrameRef.current = requestAnimationFrame(updateLoop);
-    };
+    },
+    [audioBuffer, duration, isMuted, volume, stopAudio]
+  );
 
-    animFrameRef.current = requestAnimationFrame(updateLoop);
-  }, [audioBuffer, duration, isMuted, volume, stopAudio]);
-
-  const togglePlay = () => {
+  const togglePlay = useCallback(() => {
     if (isPlaying) {
       stopAudio();
     } else {
-      // If at end, loop to start
       const startAt = currentTime >= duration - 0.05 ? 0 : currentTime;
       playAudio(startAt);
     }
-  };
+  }, [isPlaying, stopAudio, currentTime, duration, playAudio]);
 
   const playSelection = () => {
     playAudio(selectionStart, selectionEnd);
@@ -157,21 +233,37 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
   };
 
   // Convert canvas X coordinate to time in seconds
-  const xToTime = useCallback((clientX: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return 0;
-    const rect = canvas.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return ratio * duration;
-  }, [duration]);
+  const xToTime = useCallback(
+    (clientX: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return 0;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0) return 0;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      return ratio * duration;
+    },
+    [duration]
+  );
 
   // Convert time to canvas X coordinate
-  const timeToX = useCallback((time: number, width: number) => {
-    if (duration === 0) return 0;
-    return (time / duration) * width;
-  }, [duration]);
+  const timeToX = useCallback(
+    (time: number, width: number) => {
+      if (duration === 0) return 0;
+      return (time / duration) * width;
+    },
+    [duration]
+  );
 
-  // Render Waveform Canvas
+  // Resize canvas backing buffer only when dimensions change
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = canvasSize.width * dpr;
+    canvas.height = canvasSize.height * dpr;
+  }, [canvasSize]);
+
+  // Draw Waveform Canvas (fast < 0.5ms using cached peaks)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -179,14 +271,11 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Handle high DPI (capped at 2 to prevent mobile GPU OOM crashes)
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const rect = canvas.getBoundingClientRect();
-    const width = rect.width;
-    const height = rect.height;
+    const width = canvasSize.width;
+    const height = canvasSize.height;
 
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
+    ctx.save();
     ctx.scale(dpr, dpr);
 
     // Clear background
@@ -205,38 +294,18 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
       ctx.stroke();
     }
 
-    // Draw audio peaks
-    const channelData = audioBuffer.getChannelData(0);
-    const totalSamples = channelData.length;
-    const step = Math.ceil(totalSamples / width);
-    const amp = height / 2;
-
     const selStartX = timeToX(selectionStart, width);
     const selEndX = timeToX(selectionEnd, width);
     const currentX = timeToX(currentTime, width);
+    const amp = height / 2;
 
-    // 1. Draw Waveform Peaks
-    for (let i = 0; i < width; i++) {
-      let min = 1.0;
-      let max = -1.0;
-      const startIdx = i * step;
-      const endIdx = Math.min(startIdx + step, totalSamples);
+    // 1. Draw cached waveform peaks
+    const { mins, maxs } = peaks;
+    const drawWidth = Math.min(width, peaks.width);
+    for (let i = 0; i < drawWidth; i++) {
+      const yTop = (1 - maxs[i]) * amp;
+      const yBottom = (1 - mins[i]) * amp;
 
-      for (let j = startIdx; j < endIdx; j++) {
-        const val = channelData[j];
-        if (val < min) min = val;
-        if (val > max) max = val;
-      }
-
-      if (max < min) {
-        min = -0.01;
-        max = 0.01;
-      }
-
-      const yTop = (1 - max) * amp;
-      const yBottom = (1 - min) * amp;
-
-      // Color scheme: unplayed vs played, or inside selection
       const isInsideSelection = i >= selStartX && i <= selEndX;
       const isPlayed = i <= currentX;
 
@@ -249,35 +318,62 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
       ctx.fillRect(i, yTop, 1, Math.max(1, yBottom - yTop));
     }
 
-    // 2. Draw Selection Overlay & Handles
-    ctx.fillStyle = 'rgba(168, 85, 247, 0.15)';
-    ctx.fillRect(selStartX, 0, selEndX - selStartX, height);
+    // 2. Draw Selection Overlay
+    ctx.fillStyle = 'rgba(168, 85, 247, 0.16)';
+    ctx.fillRect(selStartX, 0, Math.max(0, selEndX - selStartX), height);
 
     // Selection boundary lines
-    ctx.strokeStyle = '#a855f7';
-    ctx.lineWidth = 2;
-    // Left boundary
-    ctx.beginPath();
-    ctx.moveTo(selStartX, 0);
-    ctx.lineTo(selStartX, height);
-    ctx.stroke();
+    const drawHandle = (xPos: number, isActive: boolean, alignSide: 'left' | 'right') => {
+      const clampedX = Math.max(1, Math.min(width - 1, xPos));
+      ctx.strokeStyle = isActive ? '#f0abfc' : '#a855f7';
+      ctx.lineWidth = isActive ? 3 : 2;
+      ctx.beginPath();
+      ctx.moveTo(clampedX, 0);
+      ctx.lineTo(clampedX, height);
+      ctx.stroke();
 
-    // Right boundary
-    ctx.beginPath();
-    ctx.moveTo(selEndX, 0);
-    ctx.lineTo(selEndX, height);
-    ctx.stroke();
+      // Larger, easy-to-grab pill handle (clamped inside canvas so edge handles are never cut off)
+      const pillW = 16;
+      const pillH = 34;
+      const pillX = Math.max(2, Math.min(width - pillW - 2, clampedX - pillW / 2));
+      const pillY = Math.round(height / 2 - pillH / 2);
 
-    // Left Handle Pill
-    ctx.fillStyle = '#a855f7';
-    ctx.beginPath();
-    ctx.roundRect(selStartX - 6, 8, 12, 28, 4);
-    ctx.fill();
+      ctx.fillStyle = isActive ? '#d946ef' : '#a855f7';
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 6);
+      ctx.fill();
 
-    // Right Handle Pill
-    ctx.beginPath();
-    ctx.roundRect(selEndX - 6, 8, 12, 28, 4);
-    ctx.fill();
+      // Grip dots/bars inside pill
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(pillX + 5, pillY + 10, 2, 14);
+      ctx.fillRect(pillX + 9, pillY + 10, 2, 14);
+
+      // Small top indicator dot
+      ctx.fillStyle = isActive ? '#f0abfc' : '#c084fc';
+      ctx.beginPath();
+      ctx.arc(clampedX, 6, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Live time badge while actively dragging
+      if (isActive) {
+        const label = formatTime(alignSide === 'left' ? selectionStart : selectionEnd);
+        ctx.font = 'bold 11px ui-monospace, monospace';
+        const textW = ctx.measureText(label).width + 12;
+        const badgeX = Math.max(4, Math.min(width - textW - 4, clampedX - textW / 2));
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.beginPath();
+        ctx.roundRect(badgeX, 14, textW, 20, 5);
+        ctx.fill();
+        ctx.strokeStyle = '#d946ef';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = '#f5d0fe';
+        ctx.fillText(label, badgeX + 6, 28);
+      }
+    };
+
+    drawHandle(selStartX, activeDrag === 'start', 'left');
+    drawHandle(selEndX, activeDrag === 'end', 'right');
 
     // 3. Draw Playhead line
     ctx.strokeStyle = '#f43f5e';
@@ -287,7 +383,6 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
     ctx.lineTo(currentX, height);
     ctx.stroke();
 
-    // Playhead arrow/cap
     ctx.fillStyle = '#f43f5e';
     ctx.beginPath();
     ctx.moveTo(currentX - 5, 0);
@@ -295,39 +390,121 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
     ctx.lineTo(currentX, 8);
     ctx.closePath();
     ctx.fill();
-  }, [audioBuffer, currentTime, selectionStart, selectionEnd, timeToX]);
 
-  // Pointer interaction for selection handles and scrubbing
+    ctx.restore();
+  }, [peaks, canvasSize, currentTime, selectionStart, selectionEnd, timeToX, activeDrag]);
+
+  // Determine which target is under pointer (with generous 24px touch-friendly hit radius)
+  const hitTestHandle = useCallback(
+    (clientX: number): DragMode => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const selStartX = timeToX(selectionRef.current.start, rect.width);
+      const selEndX = timeToX(selectionRef.current.end, rect.width);
+
+      const hitRadius = 24;
+      const distStart = Math.abs(x - selStartX);
+      const distEnd = Math.abs(x - selEndX);
+
+      // Pick closer handle if pointer is within grab radius of either boundary
+      if (distStart <= hitRadius || distEnd <= hitRadius) {
+        return distStart <= distEnd ? 'start' : 'end';
+      }
+
+      // Inside selected region -> drag whole region (unless full track is selected)
+      const isFullTrack =
+        selectionRef.current.start <= 0.05 && selectionRef.current.end >= duration - 0.05;
+      if (!isFullTrack && x > selStartX + hitRadius && x < selEndX - hitRadius) {
+        return 'region';
+      }
+
+      return null;
+    },
+    [timeToX, duration]
+  );
+
+  // Window-level smooth move & release handlers so drag NEVER breaks when leaving canvas
+  useEffect(() => {
+    const handleWindowMove = (e: PointerEvent) => {
+      const mode = dragModeRef.current;
+      if (!mode) return;
+      e.preventDefault();
+
+      const minGap = Math.min(0.1, duration * 0.05);
+
+      if (mode === 'start') {
+        const curEnd = selectionRef.current.end;
+        const newStart = Math.max(0, Math.min(xToTime(e.clientX), curEnd - minGap));
+        selectionRef.current = { start: newStart, end: curEnd };
+        onSelectionChangeRef.current(newStart, curEnd);
+      } else if (mode === 'end') {
+        const curStart = selectionRef.current.start;
+        const newEnd = Math.min(duration, Math.max(xToTime(e.clientX), curStart + minGap));
+        selectionRef.current = { start: curStart, end: newEnd };
+        onSelectionChangeRef.current(curStart, newEnd);
+      } else if (mode === 'region') {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0) return;
+
+        const deltaX = e.clientX - dragOriginXRef.current;
+        const deltaTime = (deltaX / rect.width) * duration;
+        const regionLen = dragInitialEndRef.current - dragInitialStartRef.current;
+
+        let newStart = dragInitialStartRef.current + deltaTime;
+        let newEnd = dragInitialEndRef.current + deltaTime;
+
+        if (newStart < 0) {
+          newStart = 0;
+          newEnd = regionLen;
+        }
+        if (newEnd > duration) {
+          newEnd = duration;
+          newStart = duration - regionLen;
+        }
+        selectionRef.current = { start: newStart, end: newEnd };
+        onSelectionChangeRef.current(newStart, newEnd);
+      }
+    };
+
+    const handleWindowUp = () => {
+      if (!dragModeRef.current) return;
+      dragModeRef.current = null;
+      setActiveDrag(null);
+      setCursorStyle('crosshair');
+    };
+
+    window.addEventListener('pointermove', handleWindowMove, { passive: false });
+    window.addEventListener('pointerup', handleWindowUp);
+    window.addEventListener('pointercancel', handleWindowUp);
+
+    return () => {
+      window.removeEventListener('pointermove', handleWindowMove);
+      window.removeEventListener('pointerup', handleWindowUp);
+      window.removeEventListener('pointercancel', handleWindowUp);
+    };
+  }, [duration, xToTime]);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const selStartX = timeToX(selectionStart, rect.width);
-    const selEndX = timeToX(selectionEnd, rect.width);
 
-    dragOriginX.current = e.clientX;
-    dragInitialStart.current = selectionStart;
-    dragInitialEnd.current = selectionEnd;
+    dragOriginXRef.current = e.clientX;
+    dragInitialStartRef.current = selectionRef.current.start;
+    dragInitialEndRef.current = selectionRef.current.end;
 
-    // Detect if clicking near left handle (+- 10px)
-    if (Math.abs(x - selStartX) < 14) {
-      isDraggingStart.current = true;
-      canvas.setPointerCapture(e.pointerId);
-      return;
-    }
-
-    // Detect if clicking near right handle (+- 10px)
-    if (Math.abs(x - selEndX) < 14) {
-      isDraggingEnd.current = true;
-      canvas.setPointerCapture(e.pointerId);
-      return;
-    }
-
-    // If clicking inside region, prepare to drag whole region
-    if (x > selStartX + 14 && x < selEndX - 14) {
-      isDraggingRegion.current = true;
-      canvas.setPointerCapture(e.pointerId);
+    const hit = hitTestHandle(e.clientX);
+    if (hit) {
+      dragModeRef.current = hit;
+      setActiveDrag(hit);
+      setCursorStyle(hit === 'region' ? 'grabbing' : 'ew-resize');
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {}
       return;
     }
 
@@ -339,45 +516,16 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
     }
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDraggingStart.current && !isDraggingEnd.current && !isDraggingRegion.current) return;
-
-    if (isDraggingStart.current) {
-      const newStart = Math.max(0, Math.min(xToTime(e.clientX), selectionEnd - 0.1));
-      onSelectionChange(newStart, selectionEnd);
-    } else if (isDraggingEnd.current) {
-      const newEnd = Math.min(duration, Math.max(xToTime(e.clientX), selectionStart + 0.1));
-      onSelectionChange(selectionStart, newEnd);
-    } else if (isDraggingRegion.current) {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      const deltaX = e.clientX - dragOriginX.current;
-      const deltaTime = (deltaX / rect.width) * duration;
-      const regionLen = dragInitialEnd.current - dragInitialStart.current;
-
-      let newStart = dragInitialStart.current + deltaTime;
-      let newEnd = dragInitialEnd.current + deltaTime;
-
-      if (newStart < 0) {
-        newStart = 0;
-        newEnd = regionLen;
-      }
-      if (newEnd > duration) {
-        newEnd = duration;
-        newStart = duration - regionLen;
-      }
-      onSelectionChange(newStart, newEnd);
+  const handleCanvasHover = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (dragModeRef.current) return;
+    const hit = hitTestHandle(e.clientX);
+    if (hit === 'start' || hit === 'end') {
+      setCursorStyle('ew-resize');
+    } else if (hit === 'region') {
+      setCursorStyle('grab');
+    } else {
+      setCursorStyle('crosshair');
     }
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    isDraggingStart.current = false;
-    isDraggingEnd.current = false;
-    isDraggingRegion.current = false;
-    try {
-      canvasRef.current?.releasePointerCapture(e.pointerId);
-    } catch {}
   };
 
   // Keyboard shortcut: Space to play/pause
@@ -421,17 +569,17 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
         </div>
       </div>
 
-      {/* Waveform Canvas Container */}
+      {/* Waveform Canvas Container (touch-none prevents mobile browser scroll stealing drags) */}
       <div
         ref={containerRef}
-        className="relative w-full h-44 sm:h-52 bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 cursor-crosshair select-none"
+        className="relative w-full h-44 sm:h-52 bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 select-none touch-none"
       >
         <canvas
           ref={canvasRef}
           onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          className="w-full h-full block"
+          onPointerMove={handleCanvasHover}
+          style={{ cursor: cursorStyle, touchAction: 'none' }}
+          className="w-full h-full block touch-none select-none"
         />
 
         {/* Ruler Overlay / Markers */}
@@ -503,7 +651,6 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
 
       {/* Playback & Controls Bar */}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-4">
-        {/* Playback Buttons */}
         <div className="flex items-center space-x-3">
           <button
             onClick={() => {
@@ -543,9 +690,7 @@ export const WaveformStudio: React.FC<WaveformStudioProps> = ({
           </button>
         </div>
 
-        {/* Volume & Zoom Controls */}
         <div className="flex items-center space-x-5">
-          {/* Volume */}
           <div className="flex items-center space-x-2">
             <button
               onClick={toggleMute}

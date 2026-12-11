@@ -39,9 +39,64 @@ const LEGACY_BROKEN_DEFAULTS = [
   'https://audiolab-demucs.hf.space'
 ];
 
+const HF_SPACE_SLUG_RE = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
+
+function isPrivateOrMetadataHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === '169.254.169.254' || host === 'metadata.google.internal' || host === '0.0.0.0') {
+    return true;
+  }
+  if (/^10\.\d+\.\d+\.\d+$/.test(host) || /^192\.168\.\d+\.\d+$/.test(host)) {
+    return true;
+  }
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(host)) {
+    return true;
+  }
+  if (/^169\.254\.\d+\.\d+$/.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+export function isValidCloudTarget(target: string): boolean {
+  const trimmed = (target || '').trim();
+  if (!trimmed || trimmed === 'auto') return true;
+  if (HF_SPACE_SLUG_RE.test(trimmed) && !trimmed.includes('..')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (isPrivateOrMetadataHost(host)) return false;
+    if (parsed.protocol === 'https:') {
+      return host !== 'localhost' && host !== '127.0.0.1';
+    }
+    if (parsed.protocol === 'http:') {
+      return host === 'localhost' || host === '127.0.0.1';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedHuggingFaceHost(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'huggingface.co' || host.endsWith('.huggingface.co') || host.endsWith('.hf.space');
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeCloudTarget(rawValue: string | null | undefined): string {
   const trimmed = (rawValue || '').trim();
   if (!trimmed || LEGACY_BROKEN_DEFAULTS.includes(trimmed)) {
+    return 'auto';
+  }
+  if (!isValidCloudTarget(trimmed)) {
     return 'auto';
   }
   return trimmed;
@@ -73,13 +128,17 @@ async function isSpaceRunning(spaceId: string): Promise<boolean> {
  */
 export async function checkCloudHealth(serverUrlOrSpace: string): Promise<boolean> {
   try {
+    const raw = (serverUrlOrSpace || '').trim();
+    if (raw && raw !== 'auto' && !isValidCloudTarget(raw)) {
+      return false;
+    }
     const target = normalizeCloudTarget(serverUrlOrSpace);
     if (target === 'auto') {
       const checks = await Promise.all(DEFAULT_CLOUD_SPACES.map(isSpaceRunning));
       return checks.some(Boolean);
     }
 
-    if (target.includes('/') && !target.startsWith('http')) {
+    if (HF_SPACE_SLUG_RE.test(target) && !target.startsWith('http')) {
       return await isSpaceRunning(target);
     }
 
@@ -108,6 +167,10 @@ export async function separateWithCloudAI(
   onProgress?: (info: SeparationProgress) => void,
   hfToken?: string
 ): Promise<SeparationResult> {
+  const rawInput = (serverUrlOrSpace || '').trim();
+  if (rawInput && rawInput !== 'auto' && !isValidCloudTarget(rawInput)) {
+    throw new Error('Invalid Cloud AI URL. Use auto, a Hugging Face Space ID (user/space), an https:// URL, or http://localhost.');
+  }
   const target = normalizeCloudTarget(serverUrlOrSpace);
   const cleanToken = (hfToken || '').trim() || undefined;
 
@@ -271,8 +334,11 @@ async function separateWithGradioClient(
 
   const decodeStem = async (stem: any): Promise<AudioBuffer> => {
     const url = typeof stem === 'string' ? stem : stem.url || stem.data;
+    if (typeof url !== 'string' || !isValidCloudTarget(url)) {
+      throw new Error('Blocked unsafe audio stem URL returned by remote server.');
+    }
     let res = await fetch(url);
-    if ((res.status === 401 || res.status === 403) && hfToken) {
+    if ((res.status === 401 || res.status === 403) && hfToken && isTrustedHuggingFaceHost(url)) {
       res = await fetch(url, { headers: { Authorization: `Bearer ${hfToken}` } });
     }
     if (!res.ok) {
@@ -422,7 +488,13 @@ async function separateWithRestApi(
   }
 
   const fetchAudioBuffer = async (dataUri: string): Promise<AudioBuffer> => {
-    const res = await fetch(dataUri);
+    if (
+      typeof dataUri !== 'string' ||
+      !/^data:audio\/(wav|mpeg|mp3|ogg|flac);base64,[a-zA-Z0-9+/=\s]+$/i.test(dataUri.trim())
+    ) {
+      throw new Error('Invalid audio stem payload returned by Cloud AI server.');
+    }
+    const res = await fetch(dataUri.trim());
     const buf = await res.arrayBuffer();
     return await ctx.decodeAudioData(buf);
   };

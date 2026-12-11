@@ -26,6 +26,7 @@ import {
   separateWithDSP,
   separateWithCloudAI,
   checkCloudHealth,
+  isValidCloudTarget,
   normalizeCloudTarget
 } from '../services/vocalSeparator';
 import { audioBufferToMp3, downloadBlob } from '../services/audioExporter';
@@ -62,9 +63,14 @@ export const VocalSplitterModal: React.FC<VocalSplitterModalProps> = ({
     return normalized;
   });
 
-  // Optional Hugging Face token (saved strictly in user's browser localStorage, never in git)
+  // Optional Hugging Face token (saved strictly in ephemeral sessionStorage, never in git or persistent localStorage)
   const [hfToken, setHfToken] = useState<string>(() => {
-    return localStorage.getItem('vocalcut_hf_token') || '';
+    try {
+      localStorage.removeItem('vocalcut_hf_token');
+      return sessionStorage.getItem('vocalcut_hf_token') || '';
+    } catch {
+      return '';
+    }
   });
   const [showToken, setShowToken] = useState(false);
 
@@ -188,6 +194,10 @@ export const VocalSplitterModal: React.FC<VocalSplitterModalProps> = ({
   }, [stopMixerPlayback]);
 
   const handleTestServer = async () => {
+    if (!isValidCloudTarget(cloudUrl)) {
+      setServerHealthStatus('offline');
+      return;
+    }
     setServerHealthStatus('checking');
     const clean = normalizeCloudTarget(cloudUrl);
     const isOk = await checkCloudHealth(clean);
@@ -204,13 +214,16 @@ export const VocalSplitterModal: React.FC<VocalSplitterModalProps> = ({
 
     try {
       if (mode === 'cloud') {
+        if (!isValidCloudTarget(cloudUrl)) {
+          throw new Error('Invalid Cloud AI target. Use auto, a Hugging Face Space ID, an https:// URL, or http://localhost.');
+        }
         const target = normalizeCloudTarget(cloudUrl);
         setCloudUrl(target);
         localStorage.setItem('vocalcut_cloud_url', target);
         if (hfToken.trim()) {
-          localStorage.setItem('vocalcut_hf_token', hfToken.trim());
+          sessionStorage.setItem('vocalcut_hf_token', hfToken.trim());
         } else {
-          localStorage.removeItem('vocalcut_hf_token');
+          sessionStorage.removeItem('vocalcut_hf_token');
         }
 
         const res = await separateWithCloudAI(
@@ -452,12 +465,12 @@ export const VocalSplitterModal: React.FC<VocalSplitterModalProps> = ({
                       const val = e.target.value;
                       setHfToken(val);
                       if (val.trim()) {
-                        localStorage.setItem('vocalcut_hf_token', val.trim());
+                        sessionStorage.setItem('vocalcut_hf_token', val.trim());
                       } else {
-                        localStorage.removeItem('vocalcut_hf_token');
+                        sessionStorage.removeItem('vocalcut_hf_token');
                       }
                     }}
-                    placeholder="Optional Hugging Face Token (hf_... saved locally on your device)"
+                    placeholder="Optional Hugging Face Token (hf_... kept in current browser session only)"
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-3 pr-9 py-1.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-amber-500/60"
                   />
                   <button

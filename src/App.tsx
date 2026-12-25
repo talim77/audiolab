@@ -1,10 +1,11 @@
-import { useState } from 'react';
-import { Navbar } from './components/Navbar';
+import { useState, useEffect } from 'react';
+import { Navbar, type AppPage } from './components/Navbar';
 import { FileUploader } from './components/FileUploader';
 import { WaveformStudio } from './components/WaveformStudio';
 import { EditingToolbar } from './components/EditingToolbar';
 import { VocalSplitterModal } from './components/VocalSplitterModal';
 import { ExportModal } from './components/ExportModal';
+import { VideoDownloaderPage } from './components/VideoDownloaderPage';
 import { extractAudioFromMedia, type ExtractedMedia } from './services/mediaExtractor';
 import { cloneAudioBuffer } from './services/audioEditor';
 import {
@@ -17,7 +18,17 @@ import {
   Shield
 } from 'lucide-react';
 
+function getInitialPage(): AppPage {
+  if (typeof window !== 'undefined' && window.location.hash === '#downloader') {
+    return 'downloader';
+  }
+  return 'studio';
+}
+
 export function App() {
+  const [activePage, setActivePage] = useState<AppPage>(getInitialPage);
+  const [downloaderOnline, setDownloaderOnline] = useState(false);
+
   const [media, setMedia] = useState<ExtractedMedia | null>(null);
   const [originalBuffer, setOriginalBuffer] = useState<AudioBuffer | null>(null);
   const [undoStack, setUndoStack] = useState<AudioBuffer[]>([]);
@@ -33,9 +44,31 @@ export function App() {
   // Status notification
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    const handleHashChange = () => {
+      setActivePage(getInitialPage());
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
+
+  const handleNavigate = (page: AppPage) => {
+    setActivePage(page);
+    const nextHash = page === 'downloader' ? '#downloader' : '#studio';
+    if (window.location.hash !== nextHash) {
+      window.history.pushState(null, '', nextHash);
+    }
+  };
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3500);
+  };
+
+  const handleImportDownloadedFile = async (file: File) => {
+    const extracted = await extractAudioFromMedia(file);
+    handleMediaLoaded(extracted);
+    handleNavigate('studio');
   };
 
   // When a new file is loaded
@@ -130,13 +163,22 @@ export function App() {
 
       {/* Navbar */}
       <Navbar
+        activePage={activePage}
+        onNavigate={handleNavigate}
         hasAudio={!!media}
+        downloaderOnline={downloaderOnline}
         onOpenSplitter={() => setIsSplitterOpen(true)}
       />
 
       {/* Main Body */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col justify-start">
-        {!media ? (
+        {activePage === 'downloader' ? (
+          <VideoDownloaderPage
+            onSendFileToStudio={handleImportDownloadedFile}
+            onServerStatusChange={setDownloaderOnline}
+            onShowToast={showToast}
+          />
+        ) : !media ? (
           /* Empty State: Hero & File Uploader */
           <div className="flex flex-col items-center justify-center my-auto py-12">
             <div className="text-center max-w-3xl mb-8">
@@ -314,7 +356,7 @@ export function App() {
             <span>Web Audio & Demucs AI</span>
           </div>
           <div>
-            Built with React, WebGPU & Web Audio API • Installable PWA
+            Built with React, WebGPU &amp; yt-dlp Backend • Installable PWA
           </div>
         </div>
       </footer>

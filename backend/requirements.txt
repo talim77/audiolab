@@ -5,3 +5,5 @@ torch
 torchaudio
 demucs
 scipy
+yt-dlp>=2024.0.0
+httpx>=0.25.0

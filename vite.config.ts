@@ -3,9 +3,13 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
 
+const appBase =
+  process.env.VITE_BASE ||
+  (process.env.NODE_ENV === 'production' ? '/audiolab/' : '/');
+
 // https://vite.dev/config/
 export default defineConfig({
-  base: process.env.NODE_ENV === 'production' ? '/audiolab/' : '/',
+  base: appBase,
   plugins: [
     react(),
     tailwindcss(),
@@ -20,8 +24,8 @@ export default defineConfig({
         background_color: '#020617',
         display: 'standalone',
         orientation: 'any',
-        start_url: '/audiolab/',
-        scope: '/audiolab/',
+        start_url: appBase,
+        scope: appBase,
         icons: [
           {
             src: 'favicon.svg',

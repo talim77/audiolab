@@ -50,6 +50,8 @@ app = FastAPI(title="VocalCut Studio Cloud API", version="1.1.0")
 
 DEFAULT_ALLOWED_ORIGINS = [
     "https://talim77.github.io",
+    "http://localhost",
+    "http://127.0.0.1",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:4173",

@@ -107,6 +107,17 @@ export function isValidDownloaderServerUrl(rawUrl: string): boolean {
   }
 }
 
+export function getDefaultDownloaderUrl(): string {
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname.toLowerCase();
+    const isLocal = host === 'localhost' || host === '127.0.0.1';
+    if (isLocal && window.location.pathname.startsWith('/audio')) {
+      return `${window.location.origin}/audio`;
+    }
+  }
+  return DEFAULT_DOWNLOADER_URL;
+}
+
 export function getSavedDownloaderUrl(): string {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
@@ -116,7 +127,7 @@ export function getSavedDownloaderUrl(): string {
   } catch {
     // ignore storage errors
   }
-  return DEFAULT_DOWNLOADER_URL;
+  return getDefaultDownloaderUrl();
 }
 
 export function saveDownloaderUrl(url: string): string {
